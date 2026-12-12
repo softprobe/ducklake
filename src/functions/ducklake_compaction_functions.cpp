@@ -641,6 +641,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	case CompactionType::REWRITE_DELETES: {
 		// when there are delete files, we always need to write row-ids because deleted rows create gaps
 		write_row_id = true;
+		write_snapshot_id = true;
 		break;
 	}
 	default:
