@@ -514,6 +514,7 @@ struct DuckLakeCompactedFileInfo {
 	DataFileIndex source_id;
 	DataFileIndex new_id;
 	optional_idx rewrite_snapshot;
+	bool preserve_history = false;
 	//! Info on delete files, in case the compaction is a delete-rewrite
 	string delete_file_path;
 	DataFileIndex delete_file_id;

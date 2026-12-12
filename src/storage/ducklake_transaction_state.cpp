@@ -737,6 +737,17 @@ CompactionInformation DuckLakeTransactionState::GetCompactionChanges(DuckLakeCom
 			}
 			bool has_new_files = !compaction.written_files.empty();
 
+			bool preserve_history = false;
+			if (type == CompactionType::MERGE_ADJACENT_TABLES) {
+				for (auto &source : compaction.source_files) {
+					if (source.max_partial_file_snapshot.IsValid() &&
+					    source.max_partial_file_snapshot.GetIndex() < source.file.begin_snapshot) {
+						preserve_history = true;
+						break;
+					}
+				}
+			}
+
 			// determine the shared snapshot bounds for the output file(s)
 			idx_t output_begin_snapshot = 0;
 			optional_idx output_max_partial_snapshot;
@@ -746,6 +757,11 @@ CompactionInformation DuckLakeTransactionState::GetCompactionChanges(DuckLakeCom
 					output_begin_snapshot = commit_snapshot.snapshot_id;
 					break;
 				case CompactionType::MERGE_ADJACENT_TABLES: {
+					if (preserve_history) {
+						// Physical lineage predates visibility in at least one source file.
+						output_begin_snapshot = commit_snapshot.snapshot_id;
+						break;
+					}
 					// track the max partial snapshot across all source files
 					optional_idx merged_max_partial_snapshot;
 					idx_t first_begin_snapshot = compaction.source_files[0].file.begin_snapshot;
@@ -781,7 +797,7 @@ CompactionInformation DuckLakeTransactionState::GetCompactionChanges(DuckLakeCom
 				}
 				auto new_file = GetNewDataFile(written_file, commit_state, table_id, file_row_id_start);
 				new_file.begin_snapshot = output_begin_snapshot;
-				if (output_max_partial_snapshot.IsValid()) {
+				if (type == CompactionType::MERGE_ADJACENT_TABLES && !preserve_history) {
 					new_file.max_partial_file_snapshot = output_max_partial_snapshot;
 				}
 				if (!first_new_id.IsValid()) {
@@ -803,6 +819,7 @@ CompactionInformation DuckLakeTransactionState::GetCompactionChanges(DuckLakeCom
 				file_info.source_id = compacted_file.file.id;
 				file_info.table_index = entry.GetTableIndex();
 				file_info.rewrite_snapshot = commit_snapshot.snapshot_id;
+				file_info.preserve_history = preserve_history;
 				if (has_new_files) {
 					file_info.new_id = DataFileIndex(first_new_id.GetIndex());
 				}

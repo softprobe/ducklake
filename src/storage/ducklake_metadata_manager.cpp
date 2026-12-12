@@ -2275,7 +2275,8 @@ FROM {METADATA_CATALOG}.ducklake_data_file data, (
 		CAST(NULL AS VARCHAR) encryption_key,
 		CAST(NULL AS VARCHAR) format
 ) del
-WHERE data.table_id=%d AND data.begin_snapshot <= {SNAPSHOT_ID} AND (
+WHERE data.table_id=%d AND data.begin_snapshot <= {SNAPSHOT_ID}
+AND (data.partial_max IS NULL OR data.partial_max >= data.begin_snapshot) AND (
 	(data.begin_snapshot >= %d) OR
 	(data.partial_max IS NOT NULL AND data.partial_max >= %d)
 );
@@ -2356,7 +2357,7 @@ main_results AS (
 		query = "WITH main_results AS (\n";
 	}
 
-	// Main query: partial deletes from delete_file table and full file deletes
+	// Compaction can retire a file without deleting the rows it contains.
 	query += StringUtil::Format(R"(
 SELECT %s, current_delete.begin_snapshot FROM (
 	SELECT data_file_id, begin_snapshot, path, path_is_relative, file_size_bytes, footer_size, encryption_key, format
@@ -2388,8 +2389,13 @@ UNION ALL
 
 SELECT %s, data.end_snapshot FROM (
 	SELECT *
-	FROM {METADATA_CATALOG}.ducklake_data_file
+	FROM {METADATA_CATALOG}.ducklake_data_file data
 	WHERE table_id = %d AND end_snapshot >= %d AND end_snapshot <= {SNAPSHOT_ID}
+	  AND NOT EXISTS (
+		SELECT 1 FROM {METADATA_CATALOG}.ducklake_snapshot_changes s
+		WHERE s.snapshot_id = data.end_snapshot
+		  AND substr(s.changes_made, 1, 15) IN ('merge_adjacent:', 'rewrite_delete:')
+	  )
 ) AS data
 LEFT JOIN LATERAL (
 	SELECT DISTINCT ON (data_file_id)
@@ -2643,8 +2649,10 @@ WITH %ssnapshot_ranges AS (
 SELECT %s
 FROM %s
 LEFT JOIN snapshot_ranges sr
-	ON COALESCE(data.partial_max, data.begin_snapshot) >= sr.begin_snapshot
-	AND COALESCE(data.partial_max, data.begin_snapshot) < sr.end_snapshot
+	ON (CASE WHEN data.partial_max > data.begin_snapshot THEN data.partial_max
+	         ELSE data.begin_snapshot END) >= sr.begin_snapshot
+	AND (CASE WHEN data.partial_max > data.begin_snapshot THEN data.partial_max
+	          ELSE data.begin_snapshot END) < sr.end_snapshot
 LEFT JOIN {METADATA_CATALOG}.ducklake_partition_info partition_spec
 	ON data.partition_id = partition_spec.partition_id AND data.table_id = partition_spec.table_id
 LEFT JOIN snapshot_ranges partition_sr
@@ -5609,10 +5617,15 @@ string DuckLakeMetadataManager::WriteMergeAdjacent(const vector<DuckLakeCompacte
 	if (resolved_paths.size() != compactions.size()) {
 		throw InternalException("WriteMergeAdjacent: resolved_paths size mismatch");
 	}
+	vector<DuckLakeCompactedFileInfo> retained_files;
 	string deleted_file_ids;
 	string scheduled_deletions;
 	for (idx_t i = 0; i < compactions.size(); ++i) {
 		auto &compaction = compactions[i];
+		if (compaction.preserve_history) {
+			retained_files.push_back(compaction);
+			continue;
+		}
 		auto &path = resolved_paths[i];
 		D_ASSERT(!compaction.path.empty());
 		// add a data file id to list of files to delete
@@ -5632,7 +5645,10 @@ string DuckLakeMetadataManager::WriteMergeAdjacent(const vector<DuckLakeCompacte
 	// including all other info (stats, delete files, partition values, etc)
 	vector<string> tables_to_delete_from {"ducklake_data_file", "ducklake_file_column_stats", "ducklake_delete_file",
 	                                      "ducklake_file_partition_value", "ducklake_file_variant_stats"};
-	string batch_query;
+	auto batch_query = WriteDeleteRewrites(retained_files);
+	if (deleted_file_ids.empty()) {
+		return batch_query;
+	}
 	for (auto &delete_from_tbl : tables_to_delete_from) {
 		batch_query += StringUtil::Format(R"(
 DELETE FROM {METADATA_CATALOG}.%s
