@@ -1,0 +1,135 @@
+# name: test/sql/rewrite_data_files/test_rewrite_preserves_row_updates.test
+# description: Preserve each surviving row's update snapshot when rewriting a file with deletes
+# group: [rewrite_data_files]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/rewrite_row_updates')
+
+statement ok
+USE lake
+
+statement ok
+CREATE TABLE lineage (id INTEGER) WITH (data_inlining_row_limit=10)
+
+statement ok
+INSERT INTO lineage VALUES (100), (200)
+
+statement ok
+SET VARIABLE original_update = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+statement ok
+INSERT INTO lineage VALUES (300), (400)
+
+statement ok
+SET VARIABLE later_update = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+statement ok
+CALL ducklake_flush_inlined_data('lake')
+
+statement ok
+DELETE FROM lineage WHERE id IN (200, 400)
+
+statement ok
+CALL ducklake_flush_inlined_data('lake')
+
+statement ok
+SET VARIABLE before_rewrite = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+query III
+SELECT table_name, files_processed, files_created
+FROM ducklake_rewrite_data_files('lake', 'lineage', delete_threshold => 0)
+----
+lineage	1	1
+
+statement ok
+SET VARIABLE rewritten_file = (SELECT data_file FROM ducklake_list_files('lake', 'lineage'))
+
+query TI
+SELECT name, field_id
+FROM parquet_schema(getvariable('rewritten_file'))
+WHERE field_id IN (2147483539, 2147483540)
+ORDER BY field_id
+----
+_ducklake_internal_snapshot_id	2147483539
+_ducklake_internal_row_id	2147483540
+
+query III
+SELECT id, _ducklake_internal_row_id,
+       _ducklake_internal_snapshot_id = CASE id WHEN 100 THEN getvariable('original_update')
+                                               WHEN 300 THEN getvariable('later_update') END
+FROM read_parquet(getvariable('rewritten_file'))
+ORDER BY id
+----
+100	0	true
+300	2	true
+
+query II
+SELECT id, rowid FROM lineage AT (VERSION => getvariable('before_rewrite')) ORDER BY id
+----
+100	0
+300	2
+
+statement ok
+CALL ducklake_expire_snapshots('lake', versions => [getvariable('before_rewrite')])
+
+query II
+SELECT id, rowid FROM lineage ORDER BY id
+----
+100	0
+300	2
+
+statement ok
+SET VARIABLE before_append = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+statement ok
+INSERT INTO lineage VALUES (500)
+
+statement ok
+SET VARIABLE appended_update = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+statement ok
+CALL ducklake_flush_inlined_data('lake')
+
+query III
+SELECT table_name, files_processed, files_created
+FROM ducklake_merge_adjacent_files('lake', 'lineage')
+----
+lineage	2	1
+
+query II
+SELECT id, rowid FROM lineage AT (VERSION => getvariable('before_append')) ORDER BY id
+----
+100	0
+300	2
+
+statement ok
+SET VARIABLE merged_file = (SELECT data_file FROM ducklake_list_files('lake', 'lineage'))
+
+query III
+SELECT id, _ducklake_internal_row_id,
+       _ducklake_internal_snapshot_id = CASE id WHEN 100 THEN getvariable('original_update')
+                                               WHEN 300 THEN getvariable('later_update')
+                                               WHEN 500 THEN getvariable('appended_update') END
+FROM read_parquet(getvariable('merged_file'))
+ORDER BY id
+----
+100	0	true
+300	2	true
+500	4	true
+
+statement ok
+SET VARIABLE merge_snapshot = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+query I
+SELECT count(*) FROM ducklake_table_changes('lake', 'main', 'lineage',
+                                            getvariable('merge_snapshot'), getvariable('merge_snapshot'))
+----
+0

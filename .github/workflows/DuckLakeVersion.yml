@@ -10,7 +10,7 @@ defaults:
 jobs:
   ducklake-version-tests:
     name: DuckLake 1.0 Backwards Compatibility
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         arch: ['linux_amd64']
